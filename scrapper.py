@@ -11,6 +11,7 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 from playwright.async_api import async_playwright
 import pytz
 import math
+import traceback
 
 # --- Конфіг ---
 LOGIN_URL = "https://shameless.sinch.cz/"
@@ -21,6 +22,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 COOKIES_FILE = "cookies.json"
 PAGE = 1
 LIMIT = 200
+HTTP_TIMEOUT = 60
 
 # --- PostgreSQL setup ---
 conn_str = DATABASE_URL  # формат: postgresql://user:pass@host:port/dbname
@@ -69,7 +71,11 @@ CHAT_ID_PARTY = os.getenv("CHAT_ID_PARTY")
 def send_to_telegram(message: str, chat_id: str):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {"chat_id": chat_id, "text": message, "parse_mode": "HTML"}
-    r = requests.post(url, data=payload)
+    try:
+        r = requests.post(url, data=payload, timeout=HTTP_TIMEOUT)
+    except Exception as e:
+        print(f"Telegram send failed: {e}")
+        return
     print("Telegram response:", r.text)
 
 
@@ -86,30 +92,92 @@ def load_cookies():
     return None
 
 
+EMAIL_SELECTORS = "#UserEmail, input[type='email'], input[name*='email' i], input[autocomplete='username']"
+PASSWORD_SELECTORS = "#UserPassword, input[type='password']"
+SUBMIT_SELECTORS = "[data-cy='sign-in-btn'], button[type='submit'], input[type='submit']"
+LOGIN_TIMEOUT_MS = 60000
+LOGIN_RETRY_SECONDS = 300  # після невдалого логіну не пробуємо знову частіше, ніж раз на 5 хв
+_last_login_failure = 0.0
+
+
+class LoginFailed(Exception):
+    pass
+
+
+async def _dump_login_page(page, reason):
+    """Пише в лог, що насправді показала сторінка логіну (щоб видно було причину збою)."""
+    try:
+        title = await page.title()
+        body = (await page.inner_text("body"))[:500].replace("\n", " | ")
+        inputs = await page.eval_on_selector_all(
+            "input, button",
+            "els => els.map(e => `${e.tagName.toLowerCase()}#${e.id}[name=${e.name}][type=${e.type}]`).slice(0, 20)")
+        print(f"❌ Login failed: {reason}\n   URL: {page.url}\n   Title: {title}\n"
+              f"   Inputs: {inputs}\n   Text: {body}")
+    except Exception as e:
+        print(f"❌ Login failed: {reason} (page dump failed: {e})")
+
+
 async def login_and_get_cookies():
+    if not EMAIL or not PASSWORD:
+        raise LoginFailed("EMAIL or PASSWORD is not set")
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
-        page = await browser.new_page()
-        await page.goto(LOGIN_URL)
+        try:
+            page = await browser.new_page()
+            page.set_default_timeout(LOGIN_TIMEOUT_MS)
+            await page.goto(LOGIN_URL, wait_until="domcontentloaded")
+            try:
+                email = page.locator(EMAIL_SELECTORS).first
+                await email.wait_for(state="visible")
+            except Exception:
+                await _dump_login_page(page, "email field not found")
+                raise LoginFailed("email field not found")
 
-        await page.fill("#UserEmail", EMAIL)
-        await page.fill("#UserPassword", PASSWORD)
-        await page.click("input[data-cy='sign-in-btn']")
-        await page.wait_for_timeout(5000)
+            await email.fill(EMAIL)
+            await page.locator(PASSWORD_SELECTORS).first.fill(PASSWORD)
+            submit = page.locator(SUBMIT_SELECTORS).first
+            if await submit.count():
+                await submit.click()
+            else:
+                await page.keyboard.press("Enter")
+            try:
+                await page.wait_for_load_state("networkidle", timeout=15000)
+            except Exception:
+                pass
+            await page.wait_for_timeout(2000)
 
-        cookies_list = await page.context.cookies()
-        await browser.close()
+            cookies_list = await page.context.cookies()
+        finally:
+            await browser.close()
 
-        cookies_dict = {c['name']: c['value'] for c in cookies_list}
-        save_cookies(cookies_dict)
-        print("🔑 Cookies refreshed!")
-        return cookies_dict
+    cookies_dict = {c['name']: c['value'] for c in cookies_list}
+    save_cookies(cookies_dict)
+    print("🔑 Cookies refreshed!")
+    return cookies_dict
+
+
+def relogin():
+    """Логін через браузер. Кидає LoginFailed, але не частіше ніж раз на LOGIN_RETRY_SECONDS."""
+    global _last_login_failure
+    wait = LOGIN_RETRY_SECONDS - (time.time() - _last_login_failure)
+    if wait > 0:
+        raise LoginFailed(f"previous login failed, next attempt in {int(wait)}s")
+    try:
+        return asyncio.run(login_and_get_cookies())
+    except Exception as e:
+        _last_login_failure = time.time()
+        if os.path.exists(COOKIES_FILE):
+            os.remove(COOKIES_FILE)  # старі cookies вже не працюють
+        if isinstance(e, LoginFailed):
+            raise
+        raise LoginFailed(f"{type(e).__name__}: {e}") from e
 
 
 def get_cookies():
     cookies = load_cookies()
     if not cookies:
-        cookies = asyncio.run(login_and_get_cookies())
+        cookies = relogin()
     return cookies
 
 def safe_json(resp):
@@ -128,14 +196,14 @@ def refresh_cookies_if_needed(resp, cookies, payload, headers):
     # 1. Явний 401
     if resp.status_code == 401:
         print("⚠️ Cookies expired (401), refreshing...")
-        cookies = asyncio.run(login_and_get_cookies())
-        return requests.post(API_URL, json=payload, headers=headers, cookies=cookies), cookies
+        cookies = relogin()
+        return requests.post(API_URL, json=payload, headers=headers, cookies=cookies, timeout=HTTP_TIMEOUT), cookies
 
     # 2. HTML login page
     if "login" in resp.text.lower() or "<html" in resp.text.lower():
         print("⚠️ Cookies expired (HTML login page), refreshing...")
-        cookies = asyncio.run(login_and_get_cookies())
-        return requests.post(API_URL, json=payload, headers=headers, cookies=cookies), cookies
+        cookies = relogin()
+        return requests.post(API_URL, json=payload, headers=headers, cookies=cookies, timeout=HTTP_TIMEOUT), cookies
 
     return resp, cookies
 
@@ -158,7 +226,7 @@ def scrape():
     }
 
     # --- ПЕРШИЙ ЗАПИТ ---
-    resp = requests.post(API_URL, json=payload_index, headers=headers, cookies=cookies)
+    resp = requests.post(API_URL, json=payload_index, headers=headers, cookies=cookies, timeout=HTTP_TIMEOUT)
     resp, cookies = refresh_cookies_if_needed(resp, cookies, payload_index, headers)
 
     data = safe_json(resp)
@@ -177,7 +245,7 @@ def scrape():
     with SessionLocal() as db:
         for page in range(1, total_pages + 1):
             payload_index["meta"]["page"] = page
-            resp = requests.post(API_URL, json=payload_index, headers=headers, cookies=cookies)
+            resp = requests.post(API_URL, json=payload_index, headers=headers, cookies=cookies, timeout=HTTP_TIMEOUT)
 
             resp, cookies = refresh_cookies_if_needed(resp, cookies, payload_index, headers)
 
@@ -203,7 +271,7 @@ def scrape():
 
                 # детальний запит
                 payload_view = {"key": f"worker/Positions/View/{pos_id}", "meta": {}, "params": {"id": pos_id}}
-                detail_resp = requests.post(API_URL, json=payload_view, headers=headers, cookies=cookies)
+                detail_resp = requests.post(API_URL, json=payload_view, headers=headers, cookies=cookies, timeout=HTTP_TIMEOUT)
                 detail_resp, cookies = refresh_cookies_if_needed(detail_resp, cookies, payload_view, headers)
 
                 detail_data = safe_json(detail_resp)
@@ -405,7 +473,18 @@ def scrape():
     )
 
 
-                    # --- Запуск ---
+def safe_scrape():
+    """Помилка одного проходу (логін, мережа, API) не зупиняє процес: наступна спроба за розкладом."""
+    try:
+        scrape()
+    except LoginFailed as e:
+        print(f"⚠️ Scrape skipped, login failed: {e}")
+    except Exception:
+        print("❌ Scrape failed:")
+        traceback.print_exc()
+
+
+# --- Запуск ---
 if __name__ == "__main__":
     # фонові потоки для команд бота і розсилки підписникам
     if subscribers:
@@ -415,10 +494,10 @@ if __name__ == "__main__":
             print(f"⚠️ subscribers.start failed: {e}")
 
     # один раз при старті
-    scrape()
+    safe_scrape()
 
-    # далі кожну хвилину
-    schedule.every(25).seconds.do(scrape)
+    # далі кожні 25 секунд
+    schedule.every(25).seconds.do(safe_scrape)
 
     while True:
         schedule.run_pending()
