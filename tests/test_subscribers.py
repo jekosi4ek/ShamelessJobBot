@@ -107,6 +107,15 @@ class TranslationTests(unittest.TestCase):
             user = db.get(s.BotUser, 5)
             self.assertIsNone(user.lang)
             self.assertEqual(s.lang_of(user), "uk")
+            self.assertFalse(user.hide_backup)  # існуючі підписники й далі отримують Záložník
+
+
+def _settings_text_for_test(chat_id):
+    with s._Session() as db:
+        return s._settings_text(db, chat_id)
+
+
+s._settings_text_for_test = _settings_text_for_test
 
 
 class BotFlowTests(unittest.TestCase):
@@ -152,9 +161,9 @@ class BotFlowTests(unittest.TestCase):
                 return p["text"]
         return None
 
-    def recipients(self, shift=FRI_NIGHT, company=10):
+    def recipients(self, shift=FRI_NIGHT, company=10, role=None):
         with s._Session() as db:
-            return s.recipients_for(db, *shift, company)
+            return s.recipients_for(db, *shift, company, role)
 
     def test_new_user_alerts_admin_once(self):
         self.msg(100, "/start")
@@ -209,6 +218,57 @@ class BotFlowTests(unittest.TestCase):
             self.assertEqual(self.recipients(company=555), [])
         finally:
             s.EXCLUDED_COMPANIES = set()
+
+    def test_hide_backup(self):
+        self.msg(100, "/start")
+        self.msg(200, "/start")
+        # за замовчуванням Záložník надсилається всім
+        self.assertEqual(sorted(self.recipients(role=2)), [100, 200])
+        self.assertIn("✅", [l for l in s._settings_text_for_test(100).split("\n") if "Záložník" in l][0])
+
+        self.msg(100, "/zaloznik")  # перемикач: вимкнути
+        self.assertIn("більше не надсилатиму", self.last_text(100))
+        self.assertEqual(self.recipients(role=2), [200])
+        self.assertEqual(sorted(self.recipients(role=0)), [100, 200])   # Pracovník
+        self.assertEqual(sorted(self.recipients(role=1)), [100, 200])   # Crewboss
+        self.assertEqual(sorted(self.recipients(role=None)), [100, 200])
+        self.assertIn("🚫", [l for l in s._settings_text_for_test(100).split("\n") if "Záložník" in l][0])
+
+        self.msg(100, "/zaloznik")  # перемикач: увімкнути знову
+        self.assertEqual(sorted(self.recipients(role=2)), [100, 200])
+
+        self.msg(100, "/zaloznik off")
+        self.msg(100, "/zaloznik off")  # явне значення не перемикає
+        self.assertEqual(self.recipients(role=2), [200])
+        self.msg(100, "/zaloznik on")
+        self.assertEqual(sorted(self.recipients(role=2)), [100, 200])
+
+        self.msg(100, "/zaloznik blabla")
+        self.assertIn("/zaloznik off", self.last_text(100))
+
+    def test_hide_backup_czech(self):
+        self.msg(300, "/start", language_code="cs")
+        self.msg(300, "/zaloznik ne")
+        self.assertIn("už nebudu posílat", self.last_text(300))
+        self.assertEqual(self.recipients(role=2), [])
+
+    def test_hide_backup_with_other_filters(self):
+        self.msg(100, "/start")
+        self.msg(100, "/company add 10")
+        self.msg(100, "/zaloznik off")
+        self.assertEqual(self.recipients(company=10, role=0), [100])
+        self.assertEqual(self.recipients(company=10, role=2), [])
+        self.assertEqual(self.recipients(company=20, role=0), [])
+
+    def test_queue_carries_role(self):
+        self.msg(100, "/start")
+        self.msg(100, "/zaloznik off")
+        self.sent.clear()
+        s._deliver("job-backup", *FRI_NIGHT, 10, 2)
+        s._deliver("job-worker", *FRI_NIGHT, 10, 0)
+        s._deliver("job-old-call", *FRI_NIGHT, 10)  # старий виклик без ролі
+        texts = [p["text"] for m, p in self.sent if m == "sendMessage"]
+        self.assertEqual(texts, ["job-worker", "job-old-call"])
 
     def test_pause_resume(self):
         self.msg(100, "/start")

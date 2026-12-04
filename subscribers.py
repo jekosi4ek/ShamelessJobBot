@@ -43,6 +43,8 @@ EXCLUDED_COMPANIES = {
 }
 ENABLED = os.getenv("SUBSCRIBERS_ENABLED", "1") != "0"
 
+BACKUP_ROLE_ID = 2  # Záložník (0 — Pracovník, 1 — Crewboss)
+
 LANGS = ("uk", "cs")
 DEFAULT_LANG = "uk"
 ADMIN_LANG = os.getenv("ADMIN_LANG", DEFAULT_LANG) if os.getenv("ADMIN_LANG") in LANGS else DEFAULT_LANG
@@ -56,6 +58,7 @@ class BotUser(Base):
     username = Column(String(255))
     first_name = Column(String(255))
     lang = Column(String(2))                                     # uk / cs; NULL = DEFAULT_LANG
+    hide_backup = Column(Boolean, nullable=False, default=False)  # не надсилати зміни Záložník
     is_active = Column(Boolean, nullable=False, default=True)    # пауза користувача або 403
     is_blocked = Column(Boolean, nullable=False, default=False)  # блокування адміном
     blocked_at = Column(DateTime)
@@ -110,6 +113,8 @@ TEXTS = {
             "/companies [текст] — список компаній з id\n"
             "/company add 123 456 або /company add назва\n"
             "/company del 123, /company clear — всі компанії\n\n"
+            "<b>Záložník</b> (резерв):\n"
+            "/zaloznik — вимкнути або знову ввімкнути зміни Záložník\n\n"
             "/schedule — мої налаштування\n"
             "/pause, /resume — зупинити або відновити сповіщення\n"
             "/lang — мова / jazyk"
@@ -125,6 +130,11 @@ TEXTS = {
         "companies": "Компанії:",
         "companies_all": "Компанії: всі",
         "language": "Мова: українська",
+        "backup_shown": "Záložník: ✅ надсилаю",
+        "backup_hidden": "Záložník: 🚫 не надсилаю",
+        "backup_off_msg": "🚫 Зміни Záložník більше не надсилатиму. /zaloznik — увімкнути знову.",
+        "backup_on_msg": "✅ Зміни Záložník знову надсилатиму. /zaloznik — вимкнути.",
+        "backup_usage": "Приклад: /zaloznik (перемкнути), /zaloznik off, /zaloznik on",
         "next_morning": " (до ранку наступного дня)",
         "unknown_cmd": "Невідома команда. /help",
         "access_closed": "Доступ закрито.",
@@ -182,6 +192,8 @@ TEXTS = {
             "/companies [text] — seznam firem s id\n"
             "/company add 123 456 nebo /company add název\n"
             "/company del 123, /company clear — všechny firmy\n\n"
+            "<b>Záložník</b>:\n"
+            "/zaloznik — vypnout nebo znovu zapnout směny Záložník\n\n"
             "/schedule — moje nastavení\n"
             "/pause, /resume — pozastavit nebo obnovit upozornění\n"
             "/lang — jazyk / мова"
@@ -197,6 +209,11 @@ TEXTS = {
         "companies": "Firmy:",
         "companies_all": "Firmy: všechny",
         "language": "Jazyk: čeština",
+        "backup_shown": "Záložník: ✅ posílám",
+        "backup_hidden": "Záložník: 🚫 neposílám",
+        "backup_off_msg": "🚫 Směny Záložník už nebudu posílat. /zaloznik — znovu zapnout.",
+        "backup_on_msg": "✅ Směny Záložník budu znovu posílat. /zaloznik — vypnout.",
+        "backup_usage": "Příklad: /zaloznik (přepnout), /zaloznik off, /zaloznik on",
         "next_morning": " (do rána následujícího dne)",
         "unknown_cmd": "Neznámý příkaz. /help",
         "access_closed": "Přístup zamítnut.",
@@ -401,6 +418,11 @@ def shift_matches(start_dt, end_dt, windows):
     return False
 
 
+def role_matches(role_id, hide_backup):
+    """Záložník відсікається лише тим, хто його вимкнув."""
+    return not (hide_backup and role_id is not None and int(role_id) == BACKUP_ROLE_ID)
+
+
 def company_matches(company_id, allowed_ids):
     """Без вибраних компаній — підходить будь-яка (крім виключених глобально)."""
     if company_id is not None and str(company_id) in EXCLUDED_COMPANIES:
@@ -482,15 +504,16 @@ def _user_label(user):
 # =====================================================================
 #  Розсилка
 # =====================================================================
-def enqueue(message, start_dt, end_dt, company_id):
+def enqueue(message, start_dt, end_dt, company_id, role_id=None):
     """Викликається з scrape(). Нічого не робить, якщо модуль не запущено."""
     if _started:
-        _queue.put((message, start_dt, end_dt, company_id))
+        _queue.put((message, start_dt, end_dt, company_id, role_id))
 
 
-def recipients_for(db, start_dt, end_dt, company_id):
-    users = db.query(BotUser.chat_id).filter(BotUser.is_active.is_(True), BotUser.is_blocked.is_(False)).all()
-    ids = [u.chat_id for u in users]
+def recipients_for(db, start_dt, end_dt, company_id, role_id=None):
+    users = db.query(BotUser.chat_id, BotUser.hide_backup).filter(
+        BotUser.is_active.is_(True), BotUser.is_blocked.is_(False)).all()
+    ids = [u.chat_id for u in users if role_matches(role_id, u.hide_backup)]
     if not ids:
         return []
     windows, companies = {}, {}
@@ -504,9 +527,9 @@ def recipients_for(db, start_dt, end_dt, company_id):
     ]
 
 
-def _deliver(message, start_dt, end_dt, company_id):
+def _deliver(message, start_dt, end_dt, company_id, role_id=None):
     with _Session() as db:
-        chat_ids = recipients_for(db, start_dt, end_dt, company_id)
+        chat_ids = recipients_for(db, start_dt, end_dt, company_id, role_id)
     for chat_id in chat_ids:
         resp = _send(chat_id, message)
         if not resp.get("ok") and resp.get("error_code") == 429:
@@ -554,6 +577,7 @@ def _settings_text(db, chat_id):
         lines += [f" • {html.escape(c.company_name or '?')} (<code>{c.company_id}</code>)" for c in companies]
     else:
         lines.append(t(lang, "companies_all"))
+    lines.append(t(lang, "backup_hidden" if user.hide_backup else "backup_shown"))
     lines.append(t(lang, "language"))
     return "\n".join(lines)
 
@@ -643,6 +667,21 @@ def _cmd_windows(db, chat_id, cmd, args, lang):
             db.add(BotUserWindow(chat_id=chat_id, weekday=d, start_min=start, end_min=end))
     db.commit()
     return _settings_text(db, chat_id)
+
+
+def _cmd_backup(db, user, args, lang):
+    """/zaloznik — перемкнути; /zaloznik off|ні|ne — не надсилати; /zaloznik on|так|ano — надсилати."""
+    arg = args[0].lower() if args else ""
+    if arg in ("off", "ні", "ni", "ne", "no", "0", "hide"):
+        user.hide_backup = True
+    elif arg in ("on", "так", "tak", "ano", "yes", "1", "show"):
+        user.hide_backup = False
+    elif not arg:
+        user.hide_backup = not user.hide_backup
+    else:
+        return t(lang, "backup_usage")
+    db.commit()
+    return t(lang, "backup_off_msg" if user.hide_backup else "backup_on_msg")
 
 
 def _set_blocked(db, target_id, blocked):
@@ -755,6 +794,8 @@ def _handle_message(db, msg):
         ) if rows else t(lang, "nothing_found")
     elif cmd == "/company":
         reply = _cmd_company(db, chat_id, args, lang)
+    elif cmd in ("/zaloznik", "/záložník", "/backup"):
+        reply = _cmd_backup(db, user, args, lang)
     elif cmd == "/pause":
         user.is_active = False
         db.commit()
@@ -868,6 +909,11 @@ def _migrate(engine):
         with engine.begin() as conn:
             conn.execute(sqlalchemy.text("ALTER TABLE bot_users ADD COLUMN lang VARCHAR(2)"))
         print("[subscribers] added column bot_users.lang")
+    if "hide_backup" not in cols:
+        with engine.begin() as conn:
+            conn.execute(sqlalchemy.text(
+                "ALTER TABLE bot_users ADD COLUMN hide_backup BOOLEAN NOT NULL DEFAULT FALSE"))
+        print("[subscribers] added column bot_users.hide_backup")
 
 
 def init(engine, token):

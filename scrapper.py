@@ -389,6 +389,7 @@ def scrape():
                                 start_dt if start else None,
                                 end_dt if end else None,
                                 pretty["ID Компанії"],
+                                pretty.get("ID Role"),
                             )
                         except Exception as e:
                             print(f"⚠️ subscribers.enqueue failed: {e}")
