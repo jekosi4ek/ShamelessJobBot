@@ -74,5 +74,54 @@ class SendToTelegramTests(unittest.TestCase):
         self.assertEqual(post.call_count, 3)
 
 
+class AdminAlertTests(unittest.TestCase):
+    def setUp(self):
+        self.sent = []
+        scrapper._alerts.clear()
+        scrapper._failing.clear()
+        scrapper._scrape_failures = 0
+        self.patches = [
+            mock.patch.object(scrapper, "ADMIN_ALERT_CHAT", "-100admin"),
+            mock.patch.object(scrapper, "send_to_telegram", side_effect=lambda m, c: self.sent.append((c, m)) or True),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+
+    def test_single_failure_is_not_reported(self):
+        scrapper.scrape_failed("sinch", "502")
+        scrapper.scrape_succeeded()
+        self.assertEqual(self.sent, [])
+
+    def test_repeated_failures_alert_once_then_recover(self):
+        for _ in range(5):
+            scrapper.scrape_failed("scrape", "OperationalError")
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.sent[0][0], "-100admin")
+        self.assertIn("OperationalError", self.sent[0][1])
+        scrapper.scrape_succeeded()
+        scrapper.scrape_succeeded()
+        self.assertEqual(len(self.sent), 2)
+        self.assertTrue(self.sent[1][1].startswith("✅"))
+
+    def test_cooldown_reports_suppressed_count(self):
+        with mock.patch.object(scrapper.time, "time", return_value=1000.0):
+            scrapper.admin_alert("delivery", "x")
+            scrapper.admin_alert("delivery", "x")
+            scrapper.admin_alert("delivery", "x")
+        with mock.patch.object(scrapper.time, "time", return_value=1000.0 + scrapper.ALERT_COOLDOWN + 1):
+            scrapper.admin_alert("delivery", "x")
+        self.assertEqual(len(self.sent), 2)
+        self.assertIn("ще 2", self.sent[1][1])
+
+    def test_no_admin_chat_sends_nothing(self):
+        with mock.patch.object(scrapper, "ADMIN_ALERT_CHAT", ""):
+            scrapper.admin_alert("scrape", "x")
+        self.assertEqual(self.sent, [])
+
+
 if __name__ == "__main__":
     unittest.main()

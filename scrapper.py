@@ -10,6 +10,7 @@ from sqlalchemy import create_engine, Column, Integer, String, Date, DateTime
 from sqlalchemy.orm import declarative_base, sessionmaker
 from playwright.async_api import async_playwright
 import pytz
+import html
 import math
 import traceback
 
@@ -64,8 +65,10 @@ except Exception as e:
 
 # --- Telegram ---
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-CHAT_ID = os.getenv("CHAT_ID") #public channel, my bot: CHATBOT_ID in railway
 CHAT_ID_PARTY = os.getenv("CHAT_ID_PARTY")
+# Адмін-канал отримує лише технічні повідомлення (збої, запуск, нові підписники),
+# а не самі зміни. Той самий чат, що й у subscribers: ADMIN_CHANNEL_ID, інакше особистий чат адміна.
+ADMIN_ALERT_CHAT = (os.getenv("ADMIN_CHANNEL_ID") or os.getenv("ADMIN_CHAT_ID") or os.getenv("CHATBOT_ID") or "").strip()
 
 
 TG_TIMEOUT = (5, 15)  # (з'єднання, читання), щоб зависла відправка не тримала скрап 60 с
@@ -107,6 +110,57 @@ def send_to_telegram(message: str, chat_id: str) -> bool:
         if attempt < TG_ATTEMPTS:
             time.sleep(2 ** (attempt - 1))
     return False
+
+
+ALERT_COOLDOWN = 30 * 60  # однакові збої — не частіше ніж раз на 30 хв
+_alerts = {}      # ключ -> {"last": час останнього сповіщення, "suppressed": скільки пропущено}
+_failing = set()  # ключі збоїв, про які повідомили і ще не повідомили про відновлення
+
+
+def admin_alert(key, text):
+    """Технічне сповіщення в адмін-канал з обмеженням частоти для кожного ключа."""
+    if not ADMIN_ALERT_CHAT:
+        return
+    now = time.time()
+    state = _alerts.get(key)
+    if state and now - state["last"] < ALERT_COOLDOWN:
+        state["suppressed"] += 1
+        return
+    extra = ""
+    if state and state["suppressed"]:
+        extra = f"\n(ще {state['suppressed']} таких за останні {ALERT_COOLDOWN // 60} хв)"
+    _alerts[key] = {"last": now, "suppressed": 0}
+    _failing.add(key)
+    send_to_telegram(f"⚠️ {text}{extra}", ADMIN_ALERT_CHAT)
+
+
+def admin_recovered(keys, text):
+    """Одне повідомлення про відновлення, якщо про якийсь із цих збоїв уже сповістили."""
+    alerted = _failing.intersection(keys)
+    for key in keys:
+        _failing.discard(key)
+        _alerts.pop(key, None)
+    if alerted and ADMIN_ALERT_CHAT:
+        send_to_telegram(f"✅ {text}", ADMIN_ALERT_CHAT)
+
+
+SCRAPE_ALERT_KEYS = ("scrape", "login", "sinch")
+SCRAPE_FAILURES_BEFORE_ALERT = 2  # одиничний 502 від sinch не вартий сповіщення
+_scrape_failures = 0
+
+
+def scrape_failed(key, text):
+    """Збій цілого проходу скрапу: сповіщення лише якщо збої йдуть підряд."""
+    global _scrape_failures
+    _scrape_failures += 1
+    if _scrape_failures >= SCRAPE_FAILURES_BEFORE_ALERT:
+        admin_alert(key, f"{text}\nНевдалих проходів підряд: {_scrape_failures}.")
+
+
+def scrape_succeeded():
+    global _scrape_failures
+    _scrape_failures = 0
+    admin_recovered(SCRAPE_ALERT_KEYS, "Скрап знову працює.")
 
 
 # --- Cookies ---
@@ -262,7 +316,8 @@ def scrape():
     data = safe_json(resp)
     if not data:
         print("❌ Cannot parse first page, aborting scrape()")
-        return
+        scrape_failed("sinch", f"Сайт sinch повернув не JSON (HTTP {resp.status_code}), скрап пропущено.")
+        return False
     meta_count = (
             data.get("entities", {}).get("meta", {}).get("count")
             or data.get("meta", {}).get("count")
@@ -405,15 +460,15 @@ def scrape():
                         f"👥 Volná místa: {pretty['Вільних місць з Усього']}\n"
                     )
 
-                    # канал (приватний адмін-канал) отримує всі компанії, включно з 555.
-                    # Якщо він недоступний, позицію не записуємо в БД: наступний скрап
-                    # побачить ту саму зміну і спробує ще раз, а не втратить її.
-                    if not send_to_telegram(message, CHAT_ID):
-                        print(f"⚠️ Position {pos_id} not delivered, will retry on next scrape")
-                        continue
-
-                    if str(pretty["ID Компанії"]) == "555" and pretty.get('ID Role') != 2:
-                        send_to_telegram(message, CHAT_ID_PARTY)
+                    # Зміни компанії 555 (крім Záložník) ідуть у канал PARTY. Якщо він недоступний,
+                    # позицію не записуємо в БД: наступний скрап побачить ту саму зміну і спробує
+                    # ще раз, а не втратить її. В адмін-канал зміни більше не надсилаються.
+                    if str(pretty["ID Компанії"]) == "555" and pretty.get('ID Role') != 2 and CHAT_ID_PARTY:
+                        if not send_to_telegram(message, CHAT_ID_PARTY):
+                            print(f"⚠️ Position {pos_id} not delivered, will retry on next scrape")
+                            admin_alert("delivery", "Не вдалося надіслати зміну в канал PARTY: "
+                                        f"{html.escape(str(pretty['Назва']))} ({pos_id}). Повтор на наступному скрапі.")
+                            continue
 
                     # особисті підписники: фільтр за днем/часом зміни і компанією, у фоновому потоці
                     if subscribers:
@@ -506,17 +561,25 @@ def scrape():
         + ", ".join(sorted(all_ids))
         + ")"
     )
+    return True
 
 
 def safe_scrape():
     """Помилка одного проходу (логін, мережа, API) не зупиняє процес: наступна спроба за розкладом."""
     try:
-        scrape()
+        ok = scrape()
     except LoginFailed as e:
         print(f"⚠️ Scrape skipped, login failed: {e}")
-    except Exception:
+        scrape_failed("login", f"Не вдається увійти на сайт sinch: {html.escape(str(e))}")
+        return
+    except Exception as e:
         print("❌ Scrape failed:")
         traceback.print_exc()
+        # лише тип помилки: текст винятку може містити URL з токеном або рядок підключення до БД
+        scrape_failed("scrape", f"Скрап упав: {type(e).__name__}.")
+        return
+    if ok:
+        scrape_succeeded()
 
 
 # --- Запуск ---
@@ -527,6 +590,9 @@ if __name__ == "__main__":
             subscribers.start(engine, BOT_TOKEN)
         except Exception as e:
             print(f"⚠️ subscribers.start failed: {e}")
+
+    if ADMIN_ALERT_CHAT:
+        send_to_telegram("🚀 Бот запущено.", ADMIN_ALERT_CHAT)
 
     # один раз при старті
     safe_scrape()

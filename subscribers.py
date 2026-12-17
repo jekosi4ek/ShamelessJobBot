@@ -569,6 +569,9 @@ def _deliver(message, start_dt, end_dt, company_id, role_id=None):
         chat_ids = recipients_for(db, start_dt, end_dt, company_id, role_id)
     for chat_id in chat_ids:
         resp = _send(chat_id, message)
+        if not resp.get("ok") and resp.get("network_error"):  # обрив з'єднання: одна повторна спроба
+            time.sleep(2)
+            resp = _send(chat_id, message)
         if not resp.get("ok") and resp.get("error_code") == 429:
             time.sleep(int((resp.get("parameters") or {}).get("retry_after", 5)) + 1)
             resp = _send(chat_id, message)
