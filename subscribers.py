@@ -435,17 +435,54 @@ def company_matches(company_id, allowed_ids):
 # =====================================================================
 #  Telegram API
 # =====================================================================
+API_TIMEOUT = (5, 30)  # (з'єднання, читання) для звичайних викликів
+POLL_TIMEOUT = 25      # long polling: довше з'єднання частіше рве мережа (Connection reset)
+_http = threading.local()  # своя requests.Session на потік: keep-alive без спільного стану
+
+
+def _session():
+    if not hasattr(_http, "session"):
+        _http.session = requests.Session()
+    return _http.session
+
+
 def _api(method, **params):
-    """Виклик Bot API. Повертає розібраний JSON або {'ok': False, ...}."""
+    """Виклик Bot API. Повертає розібраний JSON або {'ok': False, ...}.
+
+    При мережевій помилці відповідь має network_error=True, а description містить
+    лише тип помилки: текст винятку requests включає URL з токеном бота.
+    """
     url = f"https://api.telegram.org/bot{_token}/{method}"
+    read_timeout = API_TIMEOUT[1]
+    if method == "getUpdates":
+        read_timeout = int(params.get("timeout", 0)) + 10
     for key, val in list(params.items()):
         if isinstance(val, (dict, list)):
             params[key] = json.dumps(val)
     try:
-        r = requests.post(url, data=params, timeout=65)
+        r = _session().post(url, data=params, timeout=(API_TIMEOUT[0], read_timeout))
         return r.json()
+    except requests.RequestException as e:
+        if hasattr(_http, "session"):  # після обриву почати з нового з'єднання
+            del _http.session
+        return {"ok": False, "network_error": True, "description": type(e).__name__}
+    except ValueError:
+        return {"ok": False, "description": "Non-JSON response from Telegram"}
     except Exception as e:
-        return {"ok": False, "description": str(e)}
+        return {"ok": False, "description": type(e).__name__}
+
+
+def _poll_retry_delay(resp, network_failures):
+    """Пауза перед наступним getUpdates після невдалої відповіді.
+
+    Обрив з'єднання — звична річ для long polling, тож повторюємо швидко
+    (1, 2, 4 … до 30 с), щоб команди користувачів не чекали по 10 с.
+    """
+    if resp.get("network_error"):
+        return min(2 ** max(network_failures - 1, 0), 30)
+    if resp.get("error_code") == 409:  # інший екземпляр бота читає оновлення
+        return 30
+    return 10
 
 
 def _send(chat_id, text, reply_markup=None):
@@ -532,6 +569,9 @@ def _deliver(message, start_dt, end_dt, company_id, role_id=None):
         chat_ids = recipients_for(db, start_dt, end_dt, company_id, role_id)
     for chat_id in chat_ids:
         resp = _send(chat_id, message)
+        if not resp.get("ok") and resp.get("network_error"):  # обрив з'єднання: одна повторна спроба
+            time.sleep(2)
+            resp = _send(chat_id, message)
         if not resp.get("ok") and resp.get("error_code") == 429:
             time.sleep(int((resp.get("parameters") or {}).get("retry_after", 5)) + 1)
             resp = _send(chat_id, message)
@@ -877,16 +917,20 @@ def handle_update(upd):
 
 def _poll_loop():
     offset = None
+    network_failures = 0
     while True:
         try:
-            params = {"timeout": 50, "allowed_updates": ["message", "callback_query", "my_chat_member"]}
+            params = {"timeout": POLL_TIMEOUT, "allowed_updates": ["message", "callback_query", "my_chat_member"]}
             if offset is not None:
                 params["offset"] = offset
             data = _api("getUpdates", **params)
             if not data.get("ok"):
-                print(f"[subscribers] getUpdates failed: {data.get('description')}")
-                time.sleep(30 if data.get("error_code") == 409 else 10)
+                network_failures = network_failures + 1 if data.get("network_error") else 0
+                delay = _poll_retry_delay(data, network_failures)
+                print(f"[subscribers] getUpdates failed: {data.get('description')}, retry in {delay}s")
+                time.sleep(delay)
                 continue
+            network_failures = 0
             for upd in data.get("result", []):
                 offset = upd["update_id"] + 1
                 try:
