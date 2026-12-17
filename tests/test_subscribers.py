@@ -12,10 +12,12 @@ os.environ["ADMIN_CHAT_ID"] = "1"
 os.environ.pop("SUBSCRIBER_EXCLUDED_COMPANIES", None)
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import requests  # noqa: E402
 import sqlalchemy  # noqa: E402
 import subscribers as s  # noqa: E402
 
 PRAGUE = pytz.timezone("Europe/Prague")
+REAL_API = s._api  # BotFlowTests підміняє s._api на фейк
 ADMIN = 1
 
 
@@ -392,6 +394,46 @@ class BotFlowTests(unittest.TestCase):
         s.handle_update({"update_id": 4, "message": {
             "chat": {"id": -5, "type": "supergroup"}, "from": {"id": 7}, "text": "/start"}})
         self.assertEqual(self.sent, [])
+
+
+class ApiNetworkTests(unittest.TestCase):
+    def setUp(self):
+        s._token = "123:SECRET"
+
+    def test_network_error_hides_token(self):
+        class Boom:
+            def post(self, url, **kw):
+                raise requests.ConnectionError(f"Max retries exceeded with url: {url}")
+        s._http.session = Boom()
+        resp = REAL_API("getUpdates", timeout=25)
+        self.assertFalse(resp["ok"])
+        self.assertTrue(resp["network_error"])
+        self.assertNotIn("SECRET", resp["description"])
+        self.assertFalse(hasattr(s._http, "session"))  # зламана сесія відкинута
+
+    def test_getupdates_read_timeout_follows_poll_timeout(self):
+        seen = {}
+
+        class Ok:
+            def post(self, url, data=None, timeout=None):
+                seen["timeout"] = timeout
+
+                class R:
+                    def json(self):
+                        return {"ok": True, "result": []}
+                return R()
+        s._http.session = Ok()
+        REAL_API("getUpdates", timeout=s.POLL_TIMEOUT)
+        self.assertEqual(seen["timeout"], (s.API_TIMEOUT[0], s.POLL_TIMEOUT + 10))
+        REAL_API("sendMessage", chat_id=1, text="x")
+        self.assertEqual(seen["timeout"], s.API_TIMEOUT)
+        del s._http.session
+
+    def test_poll_retry_delay(self):
+        net = {"ok": False, "network_error": True}
+        self.assertEqual([s._poll_retry_delay(net, n) for n in (1, 2, 3, 6, 10)], [1, 2, 4, 30, 30])
+        self.assertEqual(s._poll_retry_delay({"ok": False, "error_code": 409}, 0), 30)
+        self.assertEqual(s._poll_retry_delay({"ok": False, "error_code": 401}, 0), 10)
 
 
 if __name__ == "__main__":

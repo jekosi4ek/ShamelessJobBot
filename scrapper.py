@@ -68,15 +68,45 @@ CHAT_ID = os.getenv("CHAT_ID") #public channel, my bot: CHATBOT_ID in railway
 CHAT_ID_PARTY = os.getenv("CHAT_ID_PARTY")
 
 
-def send_to_telegram(message: str, chat_id: str):
+TG_TIMEOUT = (5, 15)  # (з'єднання, читання), щоб зависла відправка не тримала скрап 60 с
+TG_ATTEMPTS = 3
+
+
+def send_to_telegram(message: str, chat_id: str) -> bool:
+    """Надсилає повідомлення з повторами.
+
+    True: Telegram прийняв повідомлення або остаточно відхилив його (помилка 4xx,
+    повтор нічого не змінить). False: тимчасовий збій (мережа, 5xx, 429 після всіх
+    спроб); тоді позицію не записують у БД, і наступний скрап надішле її знову.
+    """
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {"chat_id": chat_id, "text": message, "parse_mode": "HTML"}
-    try:
-        r = requests.post(url, data=payload, timeout=HTTP_TIMEOUT)
-    except Exception as e:
-        print(f"Telegram send failed: {e}")
-        return
-    print("Telegram response:", r.text)
+    for attempt in range(1, TG_ATTEMPTS + 1):
+        try:
+            r = requests.post(url, data=payload, timeout=TG_TIMEOUT)
+            data = r.json()
+        except (requests.RequestException, ValueError) as e:
+            # лише тип помилки: текст requests містить URL разом із токеном бота
+            print(f"Telegram send failed: {type(e).__name__} (attempt {attempt}/{TG_ATTEMPTS})")
+            if attempt < TG_ATTEMPTS:
+                time.sleep(2 ** (attempt - 1))
+            continue
+
+        if data.get("ok"):
+            print("Telegram response:", r.text)
+            return True
+
+        code = data.get("error_code")
+        print(f"Telegram send failed: {code} {data.get('description')} (attempt {attempt}/{TG_ATTEMPTS})")
+        if code == 429:
+            if attempt < TG_ATTEMPTS:
+                time.sleep(int((data.get("parameters") or {}).get("retry_after", 5)) + 1)
+            continue
+        if code is not None and 400 <= code < 500:
+            return True  # остаточна відмова (напр. невалідний HTML): не повторювати безкінечно
+        if attempt < TG_ATTEMPTS:
+            time.sleep(2 ** (attempt - 1))
+    return False
 
 
 # --- Cookies ---
@@ -375,11 +405,15 @@ def scrape():
                         f"👥 Volná místa: {pretty['Вільних місць з Усього']}\n"
                     )
 
+                    # канал (приватний адмін-канал) отримує всі компанії, включно з 555.
+                    # Якщо він недоступний, позицію не записуємо в БД: наступний скрап
+                    # побачить ту саму зміну і спробує ще раз, а не втратить її.
+                    if not send_to_telegram(message, CHAT_ID):
+                        print(f"⚠️ Position {pos_id} not delivered, will retry on next scrape")
+                        continue
+
                     if str(pretty["ID Компанії"]) == "555" and pretty.get('ID Role') != 2:
                         send_to_telegram(message, CHAT_ID_PARTY)
-
-                    # канал (приватний адмін-канал) отримує всі компанії, включно з 555
-                    send_to_telegram(message, CHAT_ID)
 
                     # особисті підписники: фільтр за днем/часом зміни і компанією, у фоновому потоці
                     if subscribers:
